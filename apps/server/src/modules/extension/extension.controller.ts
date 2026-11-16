@@ -86,6 +86,19 @@ export class ExtensionController {
       recycleMode: settings['recycle_mode'] === 'ROTATE' ? 'ROTATE' : 'PURGE',
       purgeAckTimeoutSeconds: this.numericSetting(settings, 'purge_ack_timeout_seconds', 120),
       purgeGateVersion: settings['purge_gate_min_version'] ?? '1.5.0',
+      // 自动登录（COOKIE-PRD §3.10）：登录页地址与选择器全部后端热配，
+      // 科应改版时改系统设置即可，不必重新发版扩展。扩展侧另有内置默认值兜底。
+      autofill: {
+        enabled: settings['autofill_enabled'] !== '0',
+        loginUrl: this.setting(settings, 'autofill_login_url', 'https://www.scienceing.com/user/login'),
+        usernameSelector: this.setting(settings, 'autofill_username_selector', '#login-form_username input[type="text"]'),
+        passwordSelector: this.setting(settings, 'autofill_password_selector', '#login-form_password input[type="password"]'),
+        agreementSelector: this.setting(settings, 'autofill_agreement_selector', '#login-form input[type="checkbox"]'),
+        submitSelector: this.setting(settings, 'autofill_submit_selector', '#login-form button[type="submit"]'),
+        // 单点冲突确认框正文标记：命中后扩展停止自动代点，交由人工点「确 定」。
+        singleSessionMarker: this.setting(settings, 'autofill_single_session_marker', '账号已经在其他地方登录'),
+        waitTimeoutMs: this.numericSetting(settings, 'autofill_wait_timeout_ms', 8000),
+      },
       // 下载包信息：前端「下载助手 / 下载最新版 ZIP」据此给出真实入口
       package: extensionPackage,
     };
@@ -97,6 +110,12 @@ export class ExtensionController {
   issueClaimProof(@CurrentUser() user: AuthUser, @Req() req: Request) {
     const identity = this.extensionProofs.requireIdentity(req.headers);
     return this.extensionProofs.issue(user.id, identity);
+  }
+
+  /** 读取字符串型系统设置：空白值回退默认（避免管理员误存空串把选择器清空）。 */
+  private setting(settings: Record<string, string>, key: string, fallback: string): string {
+    const value = (settings[key] ?? '').trim();
+    return value || fallback;
   }
 
   /** 读取数值型系统设置：仅采用 >0 的有效数字，否则回退 fallback（与 leases/accounts 的超时判定语义一致）。 */

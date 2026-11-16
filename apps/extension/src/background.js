@@ -10,8 +10,11 @@
  *  t11：归还时的本机会话清理（PURGE 链路）——收到 RECYCLING + recycleMode=PURGE 后，
  *       清掉科应域的本机存储并回执 POST /api/leases/{id}/recycle-ack。
  *       这是服务端唯一真正能让旧标签页失效的手段：改密/注销/互踢都不吊销令牌。
+ *  t12：登录页自动登录——AUTOFILL_REQUEST 时用 leaseToken 拉一次凭据，
+ *       只在扩展内部瞬时回传给该 tab 的 content script，填充完即焚。
  *
- * 安全红线：只保存 leaseToken（PRD §43），绝不保存用户/科应密码；状态用
+ * 安全红线：持久化状态只保存 leaseToken / tabLease（PRD §43），**科应密码绝不写进
+ * 任何 storage、日志或看板页面**；凭据只在内存与扩展内部消息中瞬时存在。状态用
  * chrome.storage.session（会话级、浏览器关闭即清空，隐私最小化，PRD §44 / PRODUCT-DESIGN §7.4）。
  *
  * 消息契约（content script ↔ worker）：
@@ -22,6 +25,8 @@
  *   scienceing → GET_LEASE_STATUS {leaseId} → { ok, leaseId, status }
  *   scienceing → REPORT_ACTIVITY {leaseId}  → { ok, reported }（worker 5~10s 节流合并后 POST）
  *   scienceing → OPEN_DASHBOARD {path}      → { ok }（立即归还/返回看板跳转）
+ *   scienceing → AUTOFILL_REQUEST           → { ok, username, password, config }（登录页自动登录；
+ *                                              请求不含凭据，响应只在扩展内部传递，绝不落盘/打印）
  *   worker → scienceing tab: LEASE_STATUS（含 config 阈值）/ LEASE_RELEASED / LEASE_SERVICE_ERROR（推送）
  *   worker → scienceing tab: PURGE_SESSION → { ok, method:'PAGE', detail }（要求清空本机存储并回读复核）
  */
@@ -35,6 +40,7 @@ import {
   DASHBOARD_URL,
   POLL_INTERVAL_MS,
   CONFIG_CACHE_MS,
+  DEFAULT_AUTOFILL_CONFIG,
 } from './lib/config.js';
 
 /** tabId → { leaseId, accountCode } */
@@ -47,6 +53,10 @@ const leases = new Map();
 const activityState = new Map();
 /** 正在清理中的 leaseId → 任务 Promise：防止轮询与 alarm 同时触发，重复清两遍、发两次回执。 */
 const purgeTasks = new Map();
+/** tabId → 上次自动填充时间戳（1.5s 节流：防同一登录页重复拉凭据、重复提交）。 */
+const autofillAt = new Map();
+/** leaseId → 正在进行的开窗任务：双击 / 连点复用同一次，不再开出第二个标签页。 */
+const bindTasks = new Map();
 
 let pollTimer = null;
 let configCache = null;
@@ -180,16 +190,22 @@ async function handleExtensionInfo() {
     const status = compareVersions(version, cfg.minimumVersion) < 0 ? 'outdated' : 'ready';
     return {
       version,
+      // 供看板识别「同一台浏览器装了多个助手副本」：多个副本会各自开一个科应窗口、
+      // 各画一个悬浮窗，且只有开窗的那个副本持有 tab 绑定，另一个会一直显示「未绑」。
+      extensionId: chrome.runtime.id,
       status,
       minimumVersion: cfg.minimumVersion,
       latestVersion: cfg.latestVersion,
       supportsAccountSelection: compareVersions(version, '1.4.0') >= 0,
       // 1.5.0 起支持归还时清理本机会话；服务端据此决定该租约走 PURGE 还是 ROTATE
       supportsSessionPurge: compareVersions(version, '1.5.0') >= 0,
+      // 1.6.0 起支持「打开科应」自动回填账号密码 + 勾选协议 + 提交登录；
+      // 看板据此对旧版本硬拦截，避免「只打开登录页却没有自动登录」。
+      supportsAutoLogin: compareVersions(version, '1.6.0') >= 0,
     };
   }
   // 后端不可达：扩展仍在，但无法核对版本（PRD §45 系统不可用 → 看板应禁领取）
-  return { version, status: 'error', minimumVersion: null, latestVersion: null, configError: true };
+  return { version, extensionId: chrome.runtime.id, status: 'error', minimumVersion: null, latestVersion: null, configError: true };
 }
 
 /**
@@ -216,21 +232,189 @@ async function handleClaimLease(message) {
 // BIND_AND_OPEN（PRD §15）
 // ---------------------------------------------------------------------------
 
-async function handleBindAndOpen(message) {
-  const { leaseId, leaseToken, accountCode } = message ?? {};
-  if (!leaseId || !leaseToken) return { ok: false, error: '缺少 leaseId / leaseToken' };
+/** 该 URL 是否科应登录页（复用已有标签页时据此决定要不要重载以重走自动填充）。 */
+function isLoginUrl(url) {
+  try {
+    return new URL(url).pathname.toLowerCase().includes('/user/login');
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 找出该租约已打开且仍存活的科应标签页。
+ *
+ * 为什么需要：用户双击「打开科应」、或同一台浏览器装了多个助手副本时，
+ * 每次 BIND_AND_OPEN 都新建窗口会得到两三个重复的登录页，而只有最后绑定的
+ * 那个才有租约 —— 其余窗口的悬浮窗会一直显示「未绑」、自动填充也会被跳过。
+ */
+async function findReusableScienceingTab(leaseId) {
+  for (const tabId of tabsForLease(leaseId)) {
+    try {
+      const tab = await chrome.tabs.get(tabId);
+      if (tab && isScienceingUrl(tab.url || tab.pendingUrl || '')) return tab;
+    } catch {
+      // 标签页已关闭：绑定清理由 onRemoved 负责
+    }
+  }
+  return null;
+}
+
+/**
+ * 开窗前校验 leaseToken 是否仍是当前有效令牌。
+ *
+ * 为什么必须校验：看板标签页可能开了很久，里面缓存的令牌可能已被后一次领取轮换掉
+ * （R2 语义：重复领取会换令牌）。旧实现拿旧令牌开窗 → 绑定看着成功，但随后
+ * `/status` 401 → 静默解绑 → 页面悬浮窗显示「未绑」、自动填充也被跳过，
+ * 用户看到的就是「点了打开科应，开个登录页，什么也没发生」。
+ *
+ * 网络异常时放行（不因后端抖动阻塞用户），只有明确的 401/403 才判定令牌失效。
+ */
+async function verifyLeaseToken(leaseId, leaseToken) {
+  try {
+    const res = await fetchWithTimeout(
+      `${API_BASE}/api/leases/${leaseId}/status`,
+      { headers: { Authorization: `Bearer ${leaseToken}` }, cache: 'no-store' },
+      4000,
+    );
+    if (res.status === 401 || res.status === 403) return false;
+    return true;
+  } catch {
+    return true;
+  }
+}
+
+async function openScienceingTab({ leaseId, leaseToken, accountCode }) {
+  if (!(await verifyLeaseToken(leaseId, leaseToken))) {
+    return { ok: false, error: 'LEASE_TOKEN_INVALID' };
+  }
+
+  // 先登记 token：复用已有标签页时它可能已经被 SW 回收过一次，凭据要以本次为准
+  storeLeaseToken(leaseId, leaseToken, accountCode ?? null);
+
+  const existing = await findReusableScienceingTab(leaseId);
+  if (existing?.id != null) {
+    bindTab(existing.id, { leaseId, accountCode: accountCode ?? null });
+    try {
+      await chrome.tabs.update(existing.id, { active: true });
+      if (existing.windowId != null) await chrome.windows.update(existing.windowId, { focused: true });
+    } catch {
+      // 聚焦失败不影响绑定，用户仍可在原标签页继续
+    }
+    // 仍停在登录页：多半上次自动填充没走通（表单未就绪 / 密码未托管），重载一次重走流程
+    if (isLoginUrl(existing.url)) await reloadTab(existing.id);
+    await persist();
+    void pollLease(leaseId);
+    console.log('[scienceing-extension] BIND_AND_OPEN 复用已打开的科应标签页', { tabId: existing.id, leaseId });
+    return { ok: true, leaseId, tabId: existing.id, reused: true };
+  }
 
   const tab = await chrome.tabs.create({ url: SCIENCEING_URL, active: true });
   if (!tab || tab.id == null) return { ok: false, error: '创建科应页签失败' };
 
-  storeLeaseToken(leaseId, leaseToken, accountCode ?? null);
   bindTab(tab.id, { leaseId, accountCode: accountCode ?? null });
   await persist();
   console.log('[scienceing-extension] BIND_AND_OPEN', { tabId: tab.id, leaseId, accountCode: accountCode ?? null });
 
   // 立即拉取一次状态并推送给新 Tab（新 Tab 内容脚本可能尚未就绪，失败由轮询兜底）
   void pollLease(leaseId);
-  return { ok: true, leaseId, tabId: tab.id };
+  return { ok: true, leaseId, tabId: tab.id, reused: false };
+}
+
+async function handleBindAndOpen(message) {
+  const { leaseId, leaseToken, accountCode } = message ?? {};
+  if (!leaseId || !leaseToken) return { ok: false, error: '缺少 leaseId / leaseToken' };
+
+  // 连点 / 双击：第二次进来时第一次的开窗还没落地，复用同一个 Promise 而不是再开一个窗口
+  const running = bindTasks.get(leaseId);
+  if (running) return running;
+
+  const task = openScienceingTab({ leaseId, leaseToken, accountCode });
+  bindTasks.set(leaseId, task);
+  try {
+    return await task;
+  } finally {
+    bindTasks.delete(leaseId);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 自动登录（COOKIE-PRD §3.1 / §3.3）：凭据只在这里取，绝不落盘
+// ---------------------------------------------------------------------------
+
+/**
+ * 合并后端热配的 autofill 配置。
+ * 后端存了非法值（空串 / 非字符串 / 超大超时）时逐项回退默认，避免一条坏配置
+ * 让全员的自动登录一起失效。
+ */
+function mergeAutofillConfig(server) {
+  const merged = { ...DEFAULT_AUTOFILL_CONFIG, ...(server && typeof server === 'object' ? server : {}) };
+  for (const key of [
+    'loginPathPattern', 'usernameSelector', 'passwordSelector',
+    'agreementSelector', 'submitSelector', 'singleSessionMarker',
+  ]) {
+    if (typeof merged[key] !== 'string' || !merged[key].trim()) {
+      merged[key] = DEFAULT_AUTOFILL_CONFIG[key];
+    }
+  }
+  const timeout = Number(merged.waitTimeoutMs);
+  merged.waitTimeoutMs = Number.isFinite(timeout) && timeout > 0
+    ? Math.min(Math.round(timeout), 30_000)
+    : DEFAULT_AUTOFILL_CONFIG.waitTimeoutMs;
+  return merged;
+}
+
+/**
+ * 科应登录页 content script 发来 AUTOFILL_REQUEST（**请求本身不含任何凭据**）。
+ * 校验顺序：科应域 → 登录页路径 → tab 已绑定 lease → token 仍在 → 拉凭据。
+ *
+ * 密码只作为扩展内部消息回传给该 tab 的 content script：不写 storage、不打印、
+ * 不 persist；SW 被回收后自然消失，下次请求重新拉取（后端有 60s 内 5 次频控）。
+ * 看板页面 JS 全程拿不到密码——claim/current 返回的是不含 password 的 AccountView。
+ */
+async function handleAutofillRequest(sender) {
+  const tabId = sender?.tab?.id;
+  const url = sender?.url ?? sender?.tab?.url;
+  if (tabId == null || !isScienceingUrl(url)) return { ok: false, error: '非科应页面' };
+
+  const cfg = await getExtensionConfig();
+  const autofill = mergeAutofillConfig(cfg.ok ? cfg.autofill : null);
+  if (cfg.ok && cfg.autofill?.enabled === false) {
+    return { ok: false, error: '自动登录已被管理员关闭' };
+  }
+  let pathname = '';
+  try {
+    pathname = new URL(url).pathname || '';
+  } catch {
+    // isScienceingUrl 已校验过可解析的科应 origin
+  }
+  if (!pathname.toLowerCase().includes(autofill.loginPathPattern.toLowerCase())) {
+    return { ok: false, error: '非登录页' };
+  }
+
+  // 同一登录页 1.5s 内只受理一次：防 SPA 重渲染 / 重复注入导致重复提交登录。
+  const now = Date.now();
+  if (now - (autofillAt.get(tabId) ?? 0) < 1500) return { ok: false, error: '请求过于频繁' };
+  autofillAt.set(tabId, now);
+
+  const binding = tabLease.get(tabId);
+  if (!binding) return { ok: false, error: '当前标签页未绑定租约' };
+  const lease = leases.get(binding.leaseId);
+  if (!lease?.leaseToken) return { ok: false, error: '租约凭据不可用' };
+
+  try {
+    const res = await fetchWithTimeout(
+      `${API_BASE}/api/leases/${binding.leaseId}/credentials`,
+      { headers: { Authorization: `Bearer ${lease.leaseToken}` }, cache: 'no-store' },
+      5000,
+    );
+    if (!res.ok) return { ok: false, error: `凭据下发失败（HTTP ${res.status}）` };
+    const creds = await res.json();
+    if (!creds?.username || !creds?.password) return { ok: false, error: '凭据不完整' };
+    return { ok: true, username: creds.username, password: creds.password, config: autofill };
+  } catch (error) {
+    return { ok: false, error: error && error.message ? error.message : String(error) };
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -259,6 +443,7 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
   await stateReady;
   tabLease.delete(tabId);
   pendingTabLease.delete(tabId);
+  autofillAt.delete(tabId);
   await persist();
 });
 
@@ -610,6 +795,8 @@ async function handleMessage(message, sender) {
       return handleClaimLease(message);
     case 'BIND_AND_OPEN':
       return handleBindAndOpen(message);
+    case 'AUTOFILL_REQUEST':
+      return handleAutofillRequest(sender);
     case 'GET_TAB_LEASE': {
       const tabId = sender?.tab?.id;
       const url = sender?.url ?? sender?.tab?.url;
@@ -647,7 +834,7 @@ async function handleMessage(message, sender) {
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || typeof message.type !== 'string') return false;
-  const known = ['EXTENSION_INFO', 'CLAIM_LEASE', 'BIND_AND_OPEN', 'GET_TAB_LEASE', 'GET_LEASE_STATUS', 'REPORT_ACTIVITY', 'OPEN_DASHBOARD'];
+  const known = ['EXTENSION_INFO', 'CLAIM_LEASE', 'BIND_AND_OPEN', 'AUTOFILL_REQUEST', 'GET_TAB_LEASE', 'GET_LEASE_STATUS', 'REPORT_ACTIVITY', 'OPEN_DASHBOARD'];
   if (!known.includes(message.type)) return false;
   Promise.resolve(handleMessage(message, sender)).then(sendResponse, (error) => {
     sendResponse({ ok: false, error: error && error.message ? error.message : String(error) });

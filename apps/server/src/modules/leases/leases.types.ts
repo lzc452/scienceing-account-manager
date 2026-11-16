@@ -64,9 +64,17 @@ export interface LeaseView {
   timeoutSeconds: number;
 }
 
-export interface AccountCredentialsView {
+/**
+ * 看板可见的账号视图：**永不携带密码**（COOKIE-PRD §3.1）。
+ * username 仍可展示/复制，密码只经 GET /api/leases/:id/credentials 下发给扩展。
+ */
+export interface AccountView {
   accountId: number;
   code: string;
   username: string;
+}
+
+/** 扩展专用凭据视图：只在 Service Worker 内存中存活，绝不进入看板页面 JS。 */
+export interface AccountCredentialsView extends AccountView {
   password: string;
 }

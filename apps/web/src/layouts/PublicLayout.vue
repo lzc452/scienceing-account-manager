@@ -5,7 +5,7 @@ import { LogOut } from 'lucide-vue-next'
 import Button from '@/components/ui/Button.vue'
 import Dialog from '@/components/ui/Dialog.vue'
 import PluginChip from '@/components/PluginChip.vue'
-import { authState, detectExtension, downloadExtensionZip, isLoggedIn, loadExtensionPackage, logout, pluginState } from '@/api'
+import { authState, detectExtension, downloadExtensionZip, isLoggedIn, loadExtensionPackage, logout, pluginState, redetectExtension } from '@/api'
 
 /**
  * 公开布局（首页 / 我的账号）
@@ -65,8 +65,10 @@ function confirmLogout() {
           :state="pluginState.status"
           :version="pluginState.version"
           :min-version="pluginState.minimumVersion"
+          :duplicates="pluginState.duplicateExtensions"
           class="hidden sm:flex"
           @download="downloadExtensionZip"
+          @retry="redetectExtension"
         />
 
         <div class="ml-auto flex shrink-0 items-center gap-2 sm:gap-3">

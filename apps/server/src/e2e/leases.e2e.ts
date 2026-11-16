@@ -85,6 +85,21 @@ test('游客可访问 availability 统计（不泄露密码/使用人）', async
   assert.equal(res.body.currentUser, undefined);
 });
 
+test('扩展 config 下发 autofill 热配（登录页 / 选择器 / 冲突标记 / 超时）', async () => {
+  const res = await request(app.getHttpServer()).get('/api/extension/config');
+  assert.equal(res.status, 200);
+  const autofill = res.body.autofill;
+  assert.ok(autofill, 'config 必须带 autofill 字段');
+  assert.equal(autofill.enabled, true);
+  assert.equal(autofill.loginUrl, 'https://www.scienceing.com/user/login');
+  assert.match(autofill.usernameSelector, /login-form_username/);
+  assert.match(autofill.passwordSelector, /login-form_password/);
+  assert.match(autofill.agreementSelector, /input\[type="checkbox"\]/);
+  assert.match(autofill.submitSelector, /button\[type="submit"\]/);
+  assert.equal(autofill.singleSessionMarker, '账号已经在其他地方登录');
+  assert.equal(autofill.waitTimeoutMs, 8000);
+});
+
 test('仅在请求体伪造扩展版本不能领取账号', async () => {
   resetPool();
   const forged = await request(app.getHttpServer())
@@ -184,7 +199,8 @@ test('并发领取：两用户抢最后一个账号，仅一人成功（事务�
   const winner = ok[0];
   assert.ok(winner);
   assert.equal(winner.body.account.code, 'KY-01');
-  assert.equal(winner.body.account.password, TEST_ACCOUNT_PASSWORD);
+  // 看板出口永不下发密码（COOKIE-PRD §3.1），凭据只经扩展专用接口下发
+  assert.equal(winner.body.account.password, undefined);
 
   const active = db
     .prepare(
@@ -192,6 +208,63 @@ test('并发领取：两用户抢最后一个账号，仅一人成功（事务�
     )
     .get() as unknown as { c: number };
   assert.equal(active.c, 1);
+});
+
+test('凭据隔离：claim/current 无密码，扩展专用接口凭 leaseToken 下发', async () => {
+  resetPool();
+  const claim = await claimAsExtension(app, u1Token);
+  assert.equal(claim.status, 201);
+  const leaseId = claim.body.lease.id as number;
+  const leaseToken = claim.body.leaseToken as string;
+
+  // ① 看板两个出口都不含 password
+  assert.equal(claim.body.account.password, undefined);
+  const current = await request(app.getHttpServer())
+    .get('/api/leases/current')
+    .set('Authorization', `Bearer ${u1Token}`);
+  assert.equal(current.status, 200);
+  assert.equal(current.body.account.password, undefined);
+  assert.ok(current.body.account.username, 'username 仍应可见');
+
+  // ② 无 token / 错 token 一律拒绝（扩展接口不认用户登录态）
+  const anonymous = await request(app.getHttpServer()).get(`/api/leases/${leaseId}/credentials`);
+  assert.equal(anonymous.status, 401);
+  const wrong = await request(app.getHttpServer())
+    .get(`/api/leases/${leaseId}/credentials`)
+    .set('Authorization', 'Bearer not-a-real-lease-token');
+  assert.equal(wrong.status, 401);
+
+  // ③ 正确 leaseToken 才能拿到真实密码
+  const creds = await request(app.getHttpServer())
+    .get(`/api/leases/${leaseId}/credentials`)
+    .set('Authorization', `Bearer ${leaseToken}`);
+  assert.equal(creds.status, 200);
+  assert.equal(creds.body.password, TEST_ACCOUNT_PASSWORD);
+  assert.equal(creds.body.username, current.body.account.username);
+  assert.equal(creds.body.current_password_ciphertext, undefined);
+
+  // ④ 审计记录动作但绝不记录密码
+  const rows = db
+    .prepare("SELECT metadata FROM audit_logs WHERE action = 'CREDENTIAL_ISSUED'")
+    .all() as unknown as Array<{ metadata: string | null }>;
+  assert.ok(rows.length >= 1);
+  assert.ok(!rows.some((row) => (row.metadata ?? '').includes(TEST_ACCOUNT_PASSWORD)));
+});
+
+test('凭据接口：租约结束后拒绝再下发（LEASE_NOT_ACTIVE）', async () => {
+  resetPool();
+  const claim = await claimAsExtension(app, u1Token);
+  const leaseId = claim.body.lease.id as number;
+  const leaseToken = claim.body.leaseToken as string;
+  const release = await request(app.getHttpServer())
+    .post(`/api/leases/${leaseId}/release`)
+    .set('Authorization', `Bearer ${u1Token}`);
+  assert.ok(release.status < 300);
+  const creds = await request(app.getHttpServer())
+    .get(`/api/leases/${leaseId}/credentials`)
+    .set('Authorization', `Bearer ${leaseToken}`);
+  assert.equal(creds.status, 409);
+  assert.equal(creds.body.code, 'LEASE_NOT_ACTIVE');
 });
 
 test('R2：同用户重复领取返回同一账号，不新增租约', async () => {

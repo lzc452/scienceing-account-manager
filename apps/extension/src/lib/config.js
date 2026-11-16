@@ -22,8 +22,29 @@ export const DASHBOARD_MY_URL = 'http://localhost:5173/my';
 /** 科应平台域名（content script 注入 + 打开 Tab 目标）。 */
 export const SCIENCEING_ORIGINS = ['https://www.scienceing.com', 'https://scienceing.com'];
 
-/** BIND_AND_OPEN 时打开的科应首页地址。 */
-export const SCIENCEING_URL = 'https://www.scienceing.com';
+/**
+ * BIND_AND_OPEN 时打开的地址：**科应登录页**（不再是首页）。
+ * 打开后由 content script 触发自动填充 → 勾选协议 → 提交登录；
+ * 登录成功由科应自身跳到 /search（首页）。
+ */
+export const SCIENCEING_URL = 'https://www.scienceing.com/user/login';
+
+/**
+ * 自动填充的默认配置。后端 GET /api/extension/config 下发的 `autofill` 会覆盖它，
+ * 因此科应登录页改版时改系统设置即可，不必重新发版扩展。
+ * 选择器来自 playwright/worker/src/selectors.ts（2026-09-02 真实 DOM 核对）。
+ */
+export const DEFAULT_AUTOFILL_CONFIG = {
+  enabled: true,
+  loginPathPattern: '/user/login',
+  usernameSelector: '#login-form_username input[type="text"]',
+  passwordSelector: '#login-form_password input[type="password"]',
+  agreementSelector: '#login-form input[type="checkbox"]',
+  submitSelector: '#login-form button[type="submit"]',
+  /** 单点登录冲突确认框的正文标记；命中后扩展绝不代点，交人工处理。 */
+  singleSessionMarker: '账号已经在其他地方登录',
+  waitTimeoutMs: 8000,
+};
 
 /** 后端 API 根地址（service worker fetch 用绝对地址）。 */
 export const API_BASE = 'http://localhost:3000';

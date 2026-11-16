@@ -3,6 +3,7 @@ import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
+  HttpException,
   Injectable,
   NotFoundException,
   UnauthorizedException,
@@ -18,7 +19,7 @@ import { nowIso } from '../../db/config';
 import { isVersionAtLeast } from '../../lib/version';
 import { ResetService } from '../reset/reset.service';
 import { DEFAULT_PURGE_GATE_VERSION, resolveRecycleMode, type RecycleMode } from './recycle-policy';
-import type { AccountCredentialsView, AccountRow, LeaseRow, LeaseView } from './leases.types';
+import type { AccountCredentialsView, AccountRow, AccountView, LeaseRow, LeaseView } from './leases.types';
 
 /** 无操作超时默认 24 小时（配置单位为小时，见 system_settings.inactivity_timeout_hours） */
 const DEFAULT_INACTIVITY_TIMEOUT_HOURS = 24;
@@ -63,6 +64,9 @@ export class LeasesService {
     private readonly resetService: ResetService,
   ) {}
 
+  /** leaseId → 最近 60s 内的凭据下发时间戳（防刷；仅内存，进程重启即清空）。 */
+  private readonly credentialIssuedAt = new Map<number, number[]>();
+
   private getMinimumExtensionVersion(): string {
     const row = this.dbService.db
       .prepare('SELECT value FROM system_settings WHERE key = ?')
@@ -81,9 +85,10 @@ export class LeasesService {
   /**
    * 原子领取（PRD §12 / §13 / R1 / R2）：
    *   BEGIN IMMEDIATE → 检查既有租约/目标账号 → UPDATE IN_USE → INSERT lease → COMMIT。
-   * 只有事务成功才返回 leaseToken + 账号 + 明文密码（R10）。
+   * 只有事务成功才返回 leaseToken + 账号视图（**不含密码**）。
+   * 密码改由扩展凭 leaseToken 走 credentials() 单独获取（COOKIE-PRD §3.1）。
    */
-  claim(userId: number, extensionVersion?: string, accountId?: number): { leaseToken: string; lease: LeaseView; account: AccountCredentialsView } {
+  claim(userId: number, extensionVersion?: string, accountId?: number): { leaseToken: string; lease: LeaseView; account: AccountView } {
     const db = this.dbService.db;
 
     if (accountId !== undefined && (!Number.isSafeInteger(accountId) || accountId <= 0)) {
@@ -196,8 +201,11 @@ export class LeasesService {
     }
   }
 
-  /** 当前用户活动租约（R10：仅返回本人租约对应的密码）。 */
-  current(userId: number): { lease: LeaseView | null; account: AccountCredentialsView | null } {
+  /**
+   * 当前用户活动租约（看板出口）：**account 永不含 password**。
+   * 员工端密码由浏览器扩展自动填充，页面 JS 拿不到凭据（COOKIE-PRD §3.1）。
+   */
+  current(userId: number): { lease: LeaseView | null; account: AccountView | null } {
     const db = this.dbService.db;
     const lease = db
       .prepare('SELECT * FROM leases WHERE user_id = ? AND status = ?')
@@ -206,7 +214,56 @@ export class LeasesService {
       return { lease: null, account: null };
     }
     const account = db.prepare('SELECT * FROM scienceing_accounts WHERE id = ?').get(lease.account_id) as unknown as AccountRow;
-    return { lease: this.toLeaseView(lease, account), account: this.toCredentials(account) };
+    return { lease: this.toLeaseView(lease, account), account: this.toAccountView(account) };
+  }
+
+  /**
+   * 扩展专用凭据下发（COOKIE-PRD §3.1）：`GET /api/leases/:id/credentials`。
+   *
+   * 认证只用 leaseToken —— 扩展 Service Worker 没有用户登录态，且看板页面 JS
+   * 从头到尾拿不到密码：claim/current 返回 AccountView，此处返回 AccountCredentialsView。
+   * 前置条件：租约仍为 ACTIVE（归还/回收后不再下发）；60s 内最多 5 次（防刷，
+   * 阈值放宽是为了容忍 MV3 Service Worker 被回收后的重新拉取）。
+   * 审计只记账号 code，**绝不记录密码**。
+   */
+  credentials(leaseId: number, token: string | null): AccountCredentialsView {
+    const lease = this.resolveLeaseByToken(leaseId, token);
+    if (lease.status !== LEASE_STATUS.ACTIVE) {
+      throw new ConflictException({ message: '租约已结束，无法下发凭据', code: 'LEASE_NOT_ACTIVE' });
+    }
+    this.assertCredentialRateLimit(leaseId);
+    const account = this.dbService.db
+      .prepare('SELECT * FROM scienceing_accounts WHERE id = ?')
+      .get(lease.account_id) as unknown as AccountRow | undefined;
+    if (!account) throw new NotFoundException('账号不存在');
+
+    const view = this.toCredentials(account);
+    this.audit.record({
+      action: AUDIT_ACTION.CREDENTIAL_ISSUED,
+      result: AUDIT_RESULT.SUCCESS,
+      userId: lease.user_id,
+      leaseId,
+      accountId: account.id,
+      metadata: { accountCode: account.code },
+    });
+    return view;
+  }
+
+  /** 内存频控：仅记录时间戳，不落库、不携带任何凭据信息。 */
+  private assertCredentialRateLimit(leaseId: number): void {
+    const now = Date.now();
+    const recent = (this.credentialIssuedAt.get(leaseId) ?? []).filter((at) => now - at < 60_000);
+    if (recent.length >= 5) {
+      this.audit.record({
+        action: AUDIT_ACTION.CREDENTIAL_ISSUED,
+        result: AUDIT_RESULT.FAILED,
+        leaseId,
+        metadata: { reason: 'rate_limited' },
+      });
+      throw new HttpException('凭据下发过于频繁，请稍后重试', 429);
+    }
+    recent.push(now);
+    this.credentialIssuedAt.set(leaseId, recent);
   }
 
   /**
@@ -671,14 +728,14 @@ export class LeasesService {
   private buildClaimResponse(
     leaseId: number,
     token: string,
-  ): { leaseToken: string; lease: LeaseView; account: AccountCredentialsView } {
+  ): { leaseToken: string; lease: LeaseView; account: AccountView } {
     const db = this.dbService.db;
     const lease = db.prepare('SELECT * FROM leases WHERE id = ?').get(leaseId) as unknown as LeaseRow;
     const account = db.prepare('SELECT * FROM scienceing_accounts WHERE id = ?').get(lease.account_id) as unknown as AccountRow;
     return {
       leaseToken: token,
       lease: this.toLeaseView(lease, account),
-      account: this.toCredentials(account),
+      account: this.toAccountView(account),
     };
   }
 
@@ -704,11 +761,19 @@ export class LeasesService {
     };
   }
 
-  private toCredentials(account: AccountRow): AccountCredentialsView {
+  /** 看板出口：只给账号标识，绝不附带密码。 */
+  private toAccountView(account: AccountRow): AccountView {
     return {
       accountId: account.id,
       code: account.code,
       username: account.username,
+    };
+  }
+
+  /** 扩展出口：仅由 credentials() 调用，响应不经过看板页面。 */
+  private toCredentials(account: AccountRow): AccountCredentialsView {
+    return {
+      ...this.toAccountView(account),
       password: this.decryptAccountPassword(account),
     };
   }

@@ -453,6 +453,29 @@
 
   async function mount() {
     if (host) return;
+    // 同一页面已经存在悬浮窗宿主（最常见原因：浏览器里装了多个助手副本，各自注入一份）。
+    // 两个 48×48 的环会完全重合，谁在上面完全看注入顺序 —— 若上面那个属于「没绑定租约」
+    // 的副本，用户就会在已绑定的页面上看到「未绑」。所以按状态让位/接管：
+    //   - 本副本没有租约状态（未绑定）：让位，别把别人的「已绑定」环盖成「未绑」；
+    //   - 本副本拿到了租约状态（已绑定）：接管，因为我们看到的是这个 tab 的真实状态。
+    let existing = null;
+    try {
+      existing = document.getElementById(HOST_ID);
+    } catch {
+      existing = null;
+    }
+    if (existing) {
+      if (!status) {
+        console.warn('[scienceing-extension] 已有其他助手悬浮窗且本副本未绑定租约，跳过挂载（疑似装了多个助手副本）');
+        return;
+      }
+      try {
+        existing.parentNode?.removeChild(existing);
+      } catch {
+        // 移除失败就继续挂新的，重叠好过不显示
+      }
+      console.warn('[scienceing-extension] 接管已存在的助手悬浮窗（检测到多个副本）');
+    }
     host = document.createElement('div');
     host.id = HOST_ID;
     root = host.attachShadow({ mode: 'open' });

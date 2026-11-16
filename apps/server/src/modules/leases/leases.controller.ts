@@ -58,6 +58,19 @@ export class LeasesController {
     );
   }
 
+  /**
+   * 扩展专用凭据下发（COOKIE-PRD §3.1）。
+   * 用 leaseToken 认证而非 AuthGuard：扩展 Service Worker 没有用户登录态；
+   * 响应里的 password 只进入扩展内存，看板接口（claim/current）永不下发密码。
+   */
+  @Get(':id/credentials')
+  credentials(@Param('id', ParseIntPipe) id: number, @Req() req: Request) {
+    return this.leasesService.credentials(
+      id,
+      extractBearerToken(req.headers as unknown as Record<string, unknown>),
+    );
+  }
+
   @Get(':id/status')
   status(@Param('id', ParseIntPipe) id: number, @Req() req: Request) {
     return this.leasesService.status(id, extractBearerToken(req.headers as unknown as Record<string, unknown>));
