@@ -1,6 +1,6 @@
 # 科应共享账号助手（Chrome / Edge Manifest V3）
 
-浏览器扩展只做四件事（PRD §8.1）：检查插件状态、建立 Lease↔科应 Tab 绑定、监听页面真实操作、显示账号状态悬浮窗。本包已交付 **t9 扩展核心** + **t10 Activity 监听 + Shadow DOM 悬浮窗五态**。
+浏览器扩展做五件事（PRD §8.1）：检查插件状态、建立 Lease↔科应 Tab 绑定、监听页面真实操作、显示账号状态悬浮窗、**打开科应时自动填充并登录**。已交付 t9 扩展核心 + t10 Activity/悬浮窗 + t11 归还清理 + **t12 自动登录（1.6.0 起）**。
 
 ## 目录结构
 
@@ -8,19 +8,22 @@
 apps/extension/
 ├── manifest.json                 MV3 清单（最小权限：tabs + storage；只注入看板域 + 科应域）
 ├── src/
-│   ├── background.js             module SW：握手/领取证明 / BIND_AND_OPEN / Tab 继承 / 状态轮询 / Activity 节流上报 / 悬浮窗跳转
+│   ├── background.js             module SW：握手/领取证明 / BIND_AND_OPEN / AUTOFILL_REQUEST / Tab 继承 / 状态轮询 / Activity 节流上报 / 悬浮窗跳转
 │   ├── lib/
 │   │   ├── claim.js              一次性领取证明 + 领取请求（纯函数，可单测）
-│   │   ├── config.js             域名/后端地址等环境常量（部署时替换）
+│   │   ├── config.js             域名/后端地址 + 自动填充默认配置（部署时替换）
+│   │   ├── purge.js              归还清理判定（纯函数，可单测）
 │   │   └── version.js            纯函数版本比较（node:test 覆盖）
 │   ├── content/
 │   │   ├── dashboard.js          看板域：握手 EXTENSION_PING/EXTENSION_READY + BIND_AND_OPEN
 │   │   └── scienceing/
-│   │       └── scienceing.js     科应域：Activity 监听（isTrusted + 排除插件 UI）+ 状态推送驱动
+│   │       ├── autofill.js       科应登录页：自动回填 / 勾协议 / 提交；冲突弹窗交人工（绝不代点）
+│   │       ├── password-protection.css  隐藏密码眼睛图标、禁止选中复制
+│   │       └── scienceing.js     科应域：Activity 监听 + 状态推送驱动 + 本机会话清理
 │   └── panel/
 │       └── panel.js              Shadow DOM 悬浮窗五态（#__scienceing_account_assistant__）
 ├── scripts/validate.mjs          「构建」= 结构校验 + 最小权限审计（无打包，unpacked 直载）
-└── test/                         version + claim 协议 node:test 单测
+└── test/                         version / claim / purge / binding / autofill 等 node:test 单测
 ```
 
 ## 安装（手动加载已解压扩展，PRD §53）
@@ -59,14 +62,19 @@ apps/extension/
 ```text
 看板广播 → 扩展：{ source:'scienceing-dashboard', type:'EXTENSION_PING' }
 扩展应答 → 看板：{ source:'scienceing-extension', type:'EXTENSION_READY',
-                    version:'1.4.0', status:'ready'|'outdated'|'error',
-                    minimumVersion:'1.0.0', latestVersion:'1.4.0', supportsAccountSelection:true }
+                    version:'1.6.1', extensionId:'<chrome.runtime.id>',
+                    status:'ready'|'outdated'|'error',
+                    minimumVersion:'1.0.0', latestVersion:'1.6.1',
+                    supportsAccountSelection:true, supportsSessionPurge:true, supportsAutoLogin:true }
 ```
 
-- 看板侧 3 秒内未收到 `EXTENSION_READY` 判「未安装」，禁用领取（PRD §10）。
+- 看板侧 8 秒窗口内未收到 `EXTENSION_READY` 判「未安装」，禁用领取（PRD §10）；期间每 1.2s 重发一次 ping，避免 MV3 SW 冷启动被误判。
 - `status` 语义：`ready` 就绪；`outdated` 版本低于 `GET /api/extension/config` 的 `minimumVersion`（禁止领取，PRD §11/R4）；`error` 后端不可达（PRD §45 系统不可用，看板应禁领取）。
 - 额外提供 document 自定义事件 `scienceing:extension-ready`（detail 同 EXTENSION_READY），看板可不实现 ping 广播而直接监听。
 - `supportsAccountSelection` 为 true 才启用定向领取；旧扩展缺少此字段时保持禁用，防止丢弃账号编号后普通领取。
+- **`extensionId` 用于识别「同一浏览器装了多个助手副本」**：每个副本都有自己的 Service Worker 与 tab 绑定，
+  会让「打开科应」一次开出多个登录页，且只有开窗的那个副本持有租约（另一个的悬浮窗显示「未绑」、
+  自动填充被跳过）。看板统计应答来源数量 >1 时在状态条提示「请只保留一个」。
 
 看板侧最小接线（apps/web，非本包范围，供前端对接参考）：
 
@@ -82,15 +90,34 @@ window.addEventListener('message', (e) => {
 
 | 方向 | 消息 | 载荷 → 返回 |
 |---|---|---|
-| dashboard → worker | `EXTENSION_INFO` | → `{ version, status, minimumVersion, latestVersion, supportsAccountSelection }` |
+| dashboard → worker | `EXTENSION_INFO` | → `{ version, extensionId, status, minimumVersion, latestVersion, supportsAccountSelection, supportsSessionPurge, supportsAutoLogin }` |
 | dashboard → worker | `CLAIM_LEASE` | `{ authToken, accountId? }` → 扩展先申请一次性证明，再领取账号；返回 `{ ok, data?, error? }` |
-| dashboard → worker | `BIND_AND_OPEN` | `{ leaseId, leaseToken, accountCode? }` → `{ ok, leaseId, tabId }` |
+| dashboard → worker | `BIND_AND_OPEN` | `{ leaseId, leaseToken, accountCode? }` → `{ ok, leaseId, tabId, reused }`；同一租约重复点击复用已打开的登录页（连点只开一个窗口） |
 | scienceing → worker | `GET_TAB_LEASE` | → `{ bound, leaseId?, accountCode? }` |
 | scienceing → worker | `GET_LEASE_STATUS` | `{ leaseId }` → `{ ok, leaseId, status }` |
 | scienceing → worker | `REPORT_ACTIVITY` | `{ leaseId }` → `{ ok, reported }`（worker 5~10s 节流合并后 POST） |
 | scienceing → worker | `OPEN_DASHBOARD` | `{ path }` → `{ ok, tabId }`（立即归还确认 / 返回看板跳转） |
+| scienceing → worker | `AUTOFILL_REQUEST` | 无凭据 → `{ ok, username, password, config }`（仅登录页；见下节） |
 | worker → scienceing tab | `LEASE_STATUS`（含 config 阈值）/ `LEASE_RELEASED` / `LEASE_SERVICE_ERROR` | 状态推送（驱动悬浮窗） |
 | worker → scienceing tab | `LEASE_BOUND` / `LEASE_UNBOUND` | `{ leaseId?, accountCode? }`，晚绑定启用操作监听，离开受支持域名后停止续期 |
+
+## 自动登录（t12，1.6.0 起；COOKIE-PRD §3.1 / §3.3）
+
+点「打开科应」→ SW 打开 **`https://www.scienceing.com/user/login`**（不再是首页）并绑定该 tab。登录页 content script `autofill.js` 只在 `location.pathname` 命中 `/user/login` 时发 `AUTOFILL_REQUEST`（**请求不含凭据**）：
+
+1. SW 校验：科应域 → 登录页路径 → tab 已绑定 lease → leaseToken 仍在 → 1.5s 节流；
+2. SW 带 `Authorization: Bearer <leaseToken>` 调 `GET /api/leases/:id/credentials`（后端 60s 内最多 5 次，租约非 ACTIVE 返回 409 `LEASE_NOT_ACTIVE`）；
+3. 凭据作为**扩展内部消息**回传给该 tab，自动回填（React 兼容的原生 setter）、勾选用户协议、点击登录；
+4. 若正文出现「账号已经在其他地方登录」→ 插入提示条，**绝不代点「确 定」**，交人工处理；
+5. 无冲突且 URL 离开 `/user/login` → 科应自己跳 `/search`（首页），助手清理提示条并停表。
+
+**凭据红线**：看板 `POST /api/leases` 与 `GET /api/leases/current` 返回不含 password 的 `AccountView`；密码只在 SW 内存与扩展内部消息里瞬时存在，**不写 storage、不打印、不向页面 postMessage、不进 DOM**，填充完立即置空。仍**不申请** `scripting` / `activeTab` 权限，最小权限审计不变。
+
+选择器、冲突标记、超时由 `GET /api/extension/config` 的 `autofill` 字段热配（科应改版不必发版扩展）；`autofill_enabled=0` 可一键关闭。看板对 `supportsAutoLogin=false`（版本 < 1.6.0）的扩展硬禁用「打开科应」按钮。
+
+**选择器兜底（1.6.1）**：热配选择器全部落空时，按结构定位——页面第一个 `input[type=password]`，以及它所在 `form` 里的第一个文本输入 / 复选框 / `button[type=submit]`。平台把 id、class 改掉也不会静默失败；仍找不到表单时页面顶部给出明确提示（而不是「什么都没发生」）。
+**未绑定提示（1.6.1）**：`AUTOFILL_REQUEST` 返回「当前标签页未绑定租约」时不再静默跳过，而是提示「请从看板点『打开科应』；若多开助手副本，请只保留一个」。
+**重复副本（1.6.1）**：`extensionId` 用于看板识别多副本；`BIND_AND_OPEN` 对同一租约幂等（连点复用同一标签页，`reused:true`）；悬浮窗宿主已存在时按绑定状态让位/接管，避免已绑定的页面被另一个副本的「未绑」环盖住。
 
 领取时，worker 以 `chrome-extension://<runtime.id>` Origin 调用 `POST /api/extension/claim-proof`，再把短时一次性 `extensionProof` 提交给 `POST /api/leases`。证明绑定当前用户、扩展 ID 与版本且消费后失效；普通看板页面仅伪造请求体版本号无法领取。企业部署建议同时设置后端 `SCIENCEING_EXTENSION_IDS` 白名单。
 

@@ -68,9 +68,9 @@
           leaseToken: data.leaseToken,
           accountCode: data.accountCode,
         });
-        post({ type: 'BIND_ACK', ok: true, ...result });
+        post({ type: 'BIND_ACK', ok: true, extensionId: chrome.runtime.id, ...result });
       } catch (error) {
-        post({ type: 'BIND_ACK', ok: false, error: String(error) });
+        post({ type: 'BIND_ACK', ok: false, extensionId: chrome.runtime.id, error: String(error) });
       }
     }
   });

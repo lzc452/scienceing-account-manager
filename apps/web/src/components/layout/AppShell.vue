@@ -6,7 +6,7 @@ import PluginChip from '@/components/PluginChip.vue'
 import Dialog from '@/components/ui/Dialog.vue'
 import Button from '@/components/ui/Button.vue'
 import { cn } from '@/lib/utils'
-import { detectExtension, downloadExtensionZip, loadExtensionPackage, pluginState } from '@/api'
+import { detectExtension, downloadExtensionZip, loadExtensionPackage, pluginState, redetectExtension } from '@/api'
 
 /** 与 Tailwind 的 lg 断点保持一致 */
 const DESKTOP_QUERY = '(min-width: 1024px)'
@@ -180,7 +180,9 @@ function isActive(path) {
             :state="pluginState.status"
             :version="pluginState.version"
             :min-version="pluginState.minimumVersion"
+            :duplicates="pluginState.duplicateExtensions"
             @download="downloadExtensionZip"
+            @retry="redetectExtension"
           />
         </div>
       </div>

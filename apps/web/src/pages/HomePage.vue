@@ -19,6 +19,7 @@ import {
   isAdmin,
   isLoggedIn,
   pluginState,
+  saveLeaseToken,
 } from '@/api'
 import { getAdminAccounts } from '@/api/admin'
 import { STATUS_META, toStatusKind } from '@/lib/status'
@@ -165,7 +166,7 @@ async function onClaim(accountId) {
   try {
     const res = await claimLease(accountId)
     // 暂存 leaseToken（后端只存其哈希、无法从 current 还原），供「打开科应」BIND_AND_OPEN 使用
-    if (res?.leaseToken) sessionStorage.setItem('scienceing_lease_token', res.leaseToken)
+    if (res?.leaseToken) saveLeaseToken(res.leaseToken)
     toast({ title: `已领取 ${res.account.code}`, description: '正在跳转到我的账号…', variant: 'success' })
     router.push('/my')
   } catch (e) {

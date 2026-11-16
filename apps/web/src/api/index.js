@@ -45,50 +45,64 @@ export const pluginState = reactive({
   status: USE_MOCK ? 'ready' : 'detecting',
   version: USE_MOCK ? '1.4.0' : '',
   supportsAccountSelection: USE_MOCK,
+  /** 1.6.0+ 才支持「打开科应」自动回填/自动登录；旧版本硬拦截，避免只开登录页却不登录。 */
+  supportsAutoLogin: USE_MOCK,
   minimumVersion: '',
   latestVersion: '',
+  /** 应答握手的扩展 id；duplicateExtensions > 1 说明浏览器里装了多个助手副本。 */
+  extensionId: '',
+  duplicateExtensions: USE_MOCK ? 1 : 0,
 })
 
-let extensionDetectionStarted = false
+/** 握手监听只绑定一次；detectExtension / redetectExtension 只负责发 ping 与计时。 */
+let extensionListenersBound = false
+let detectionTimer = null
+let pingTimer = null
+let settleStopTimer = null
+let detectionSettled = false
+let lastRedetectAt = 0
+/** 本轮检测里应答过的扩展 id 集合：用来发现「同一浏览器装了多个副本」。 */
+let seenExtensionIds = new Set()
 
 /**
- * 扩展握手检测（契约见 apps/extension/README.md / content/dashboard.js）：
- * 广播 EXTENSION_PING，扩展以 EXTENSION_READY 应答（含 version/status/minimumVersion/latestVersion）；
- * 3 秒无应答判定未安装。status：ready | outdated | error（后端不可达，禁领取，PRD §45）。
- *
- * 真实浏览器验证（USE_MOCK=false）：
- *   1. 在 Edge/Chrome 加载已解压扩展（apps/extension），开启开发者模式；
- *   2. 启动后端（3000）+ 前端 dev（5173，代理 /api），打开看板；
- *   3. Console 观察广播 EXTENSION_PING 与扩展应答 EXTENSION_READY（或 3s 超时判未安装）。
+ * MV3 Service Worker 冷启动 + /api/extension/config（扩展侧 2.5s 超时）很容易超过 3s，
+ * 旧实现「3 秒一次性判定」会把已安装的扩展误判成未安装，故给 8s 窗口并周期重发 ping。
  */
-export function detectExtension() {
-  if (USE_MOCK || extensionDetectionStarted) return
-  extensionDetectionStarted = true
+const DETECTION_WINDOW_MS = 8000
+const PING_INTERVAL_MS = 1200
 
-  let settled = false
-  const timer = window.setTimeout(() => settle({ status: 'missing' }), 3000)
+function clearDetectionTimers() {
+  if (detectionTimer !== null) { window.clearTimeout(detectionTimer); detectionTimer = null }
+  if (pingTimer !== null) { window.clearInterval(pingTimer); pingTimer = null }
+  if (settleStopTimer !== null) { window.clearTimeout(settleStopTimer); settleStopTimer = null }
+}
 
-  function settle(detail) {
-    if (settled) return
-    settled = true
-    window.clearTimeout(timer)
-    window.removeEventListener('message', onMessage)
-    document.removeEventListener('scienceing:extension-ready', onDocumentEvent)
-    applyExtensionState(detail)
-  }
+/**
+ * 记录应答握手的扩展 id。
+ *
+ * 为什么需要：Chrome 允许同一台机器同时加载多个「已解压」副本（常见于升级时又加载了
+ * 新目录却没移除旧目录）。每个副本都有自己的 Service Worker 和 tab 绑定，于是
+ * 「打开科应」会开出多个登录页，且只有开窗的那个副本持有租约 —— 另一个副本的悬浮窗
+ * 永远显示「未绑」、自动填充也会因未绑定被跳过。看板据此直接提示用户只保留一个。
+ */
+function recordExtensionId(detail) {
+  const id = typeof detail?.extensionId === 'string' ? detail.extensionId.trim() : ''
+  if (!id) return
+  seenExtensionIds.add(id)
+  pluginState.extensionId = [...seenExtensionIds][0]
+  pluginState.duplicateExtensions = seenExtensionIds.size
+}
 
-  function onMessage(e) {
-    if (e.source !== window || e.data?.source !== 'scienceing-extension') return
-    if (e.data?.type === 'EXTENSION_READY') settle(e.data)
-  }
-
-  function onDocumentEvent(e) {
-    settle(e.detail)
-  }
-
-  window.addEventListener('message', onMessage)
-  document.addEventListener('scienceing:extension-ready', onDocumentEvent)
-  window.postMessage({ source: 'scienceing-dashboard', type: 'EXTENSION_PING' }, '*')
+/**
+ * 首个应答后不要立刻停止 ping：再多听 1.8s，才数得清有几个副本在同一页面上应答。
+ * 8s 窗口仍然保留，避免整个检测期一直发包。
+ */
+function scheduleStopPinging() {
+  if (settleStopTimer !== null) return
+  settleStopTimer = window.setTimeout(() => {
+    settleStopTimer = null
+    clearDetectionTimers()
+  }, 1800)
 }
 
 function applyExtensionState(detail) {
@@ -96,8 +110,85 @@ function applyExtensionState(detail) {
   pluginState.minimumVersion = detail?.minimumVersion || ''
   pluginState.latestVersion = detail?.latestVersion || ''
   pluginState.supportsAccountSelection = detail?.supportsAccountSelection === true
+  pluginState.supportsAutoLogin = detail?.supportsAutoLogin === true
   const status = detail?.status
   pluginState.status = status === 'ready' || status === 'outdated' || status === 'error' ? status : 'missing'
+}
+
+/** 状态只允许变好：避免扩展一次配置请求失败，把已就绪状态打回「未检测到助手」。 */
+const STATE_RANK = { missing: 0, error: 1, outdated: 2, ready: 3 }
+function acceptExtensionState(detail) {
+  const raw = detail?.status
+  const normalized = raw === 'ready' || raw === 'outdated' || raw === 'error' ? raw : 'missing'
+  if (pluginState.status !== 'detecting' && STATE_RANK[normalized] <= (STATE_RANK[pluginState.status] ?? 0)) return
+  applyExtensionState({ ...detail, status: normalized })
+}
+
+function onExtensionMessage(e) {
+  if (e.source !== window || e.data?.source !== 'scienceing-extension') return
+  if (e.data?.type !== 'EXTENSION_READY') return
+  detectionSettled = true
+  recordExtensionId(e.data)
+  acceptExtensionState(e.data)
+  scheduleStopPinging()
+}
+
+function onExtensionReadyEvent(e) {
+  detectionSettled = true
+  recordExtensionId(e.detail)
+  acceptExtensionState(e.detail)
+  scheduleStopPinging()
+}
+
+function bindExtensionListeners() {
+  if (extensionListenersBound) return
+  extensionListenersBound = true
+  window.addEventListener('message', onExtensionMessage)
+  document.addEventListener('scienceing:extension-ready', onExtensionReadyEvent)
+  // 装完扩展切回标签页 / 窗口重新聚焦时自动重探，无需硬刷新；
+  // 已就绪但发现多个副本时也重探，便于用户卸载多余副本后状态自动恢复。
+  const shouldRedetect = () => pluginState.status !== 'ready' || pluginState.duplicateExtensions > 1
+  window.addEventListener('focus', () => {
+    if (shouldRedetect()) redetectExtension(true)
+  })
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && shouldRedetect()) redetectExtension(true)
+  })
+}
+
+/**
+ * 扩展握手检测（契约见 apps/extension/README.md / content/dashboard.js）：
+ * 广播 EXTENSION_PING，扩展以 EXTENSION_READY 应答（含 version/status/minimumVersion/latestVersion）。
+ * status：ready | outdated | error（后端不可达，禁领取，PRD §45）| missing。
+ */
+export function detectExtension() {
+  if (USE_MOCK) return
+  bindExtensionListeners()
+  if (detectionTimer === null && pingTimer === null) redetectExtension()
+}
+
+/** 重新握手：顶栏「重新检测」按钮或窗口重新聚焦时调用；throttled=true 用于自动触发节流。 */
+export function redetectExtension(throttled = false) {
+  if (USE_MOCK) return
+  bindExtensionListeners()
+  const now = Date.now()
+  if (throttled === true && now - lastRedetectAt < 2000) return
+  lastRedetectAt = now
+  clearDetectionTimers()
+  // 每轮重新计数：用户卸载多余副本后点「重新检测」应立刻回到 1
+  seenExtensionIds = new Set()
+  pluginState.extensionId = ''
+  pluginState.duplicateExtensions = 0
+  if (pluginState.status !== 'ready') pluginState.status = 'detecting'
+  detectionSettled = false
+  window.postMessage({ source: 'scienceing-dashboard', type: 'EXTENSION_PING' }, '*')
+  pingTimer = window.setInterval(() => {
+    window.postMessage({ source: 'scienceing-dashboard', type: 'EXTENSION_PING' }, '*')
+  }, PING_INTERVAL_MS)
+  detectionTimer = window.setTimeout(() => {
+    clearDetectionTimers()
+    if (!detectionSettled && pluginState.status !== 'ready') applyExtensionState({ status: 'missing' })
+  }, DETECTION_WINDOW_MS)
 }
 
 /**
@@ -302,6 +393,40 @@ async function ensureExtensionToken() {
   const data = await http('POST', '/auth/extension-token')
   authState.token = data?.token || ''
   return authState.token
+}
+
+/**
+ * 租约令牌（leaseToken）本机缓存。
+ *
+ * 后端只存它的哈希、无法从 `current` 还原，所以「打开科应」必须由前端暂存。
+ * 旧实现只写 sessionStorage：刷新同一标签页没问题，但**新开标签页 / 重启浏览器就丢**，
+ * 表现为「明明已领取账号，却提示缺少租约绑定信息、打不开科应」。
+ * 现在同时写 sessionStorage 与 localStorage（同一浏览器内跨标签、跨重启可用），
+ * 归还时两处一起清。令牌生命周期等同登录态，暴露面不变（页面 JS 本来就能读 sessionStorage）。
+ */
+const LEASE_TOKEN_KEY = 'scienceing_lease_token'
+
+export function saveLeaseToken(token) {
+  if (!token) return
+  try { window.sessionStorage.setItem(LEASE_TOKEN_KEY, token) } catch { /* 隐私模式可能禁用 */ }
+  try { window.localStorage.setItem(LEASE_TOKEN_KEY, token) } catch { /* 同上 */ }
+}
+
+export function readLeaseToken() {
+  try {
+    const fromSession = window.sessionStorage.getItem(LEASE_TOKEN_KEY)
+    if (fromSession) return fromSession
+  } catch { /* 忽略 */ }
+  try {
+    return window.localStorage.getItem(LEASE_TOKEN_KEY) || ''
+  } catch {
+    return ''
+  }
+}
+
+export function clearLeaseToken() {
+  try { window.sessionStorage.removeItem(LEASE_TOKEN_KEY) } catch { /* 忽略 */ }
+  try { window.localStorage.removeItem(LEASE_TOKEN_KEY) } catch { /* 忽略 */ }
 }
 
 export async function claimLease(accountId) {
