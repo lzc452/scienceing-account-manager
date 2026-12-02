@@ -201,7 +201,7 @@ test('EXTENSION_INFO：上报 extensionId，供看板识别「装了多个助手
  * Content Script：自动回填 / 勾协议 / 提交 / 冲突弹窗交人工
  * ------------------------------------------------------------------------- */
 
-function dom({ path = '/user/login', reply = { ok: true, username: USERNAME, password: SECRET, config: config.DEFAULT_AUTOFILL_CONFIG }, conflictOnSubmit = false, successOnSubmit = false, fallback = false } = {}) {
+function dom({ path = '/user/login', reply = { ok: true, username: USERNAME, password: SECRET, config: config.DEFAULT_AUTOFILL_CONFIG }, conflictOnSubmit = false, successOnSubmit = false, fallback = false, noForm = false } = {}) {
   const requests = [];
   const clicks = [];
   const notices = [];
@@ -259,6 +259,10 @@ function dom({ path = '/user/login', reply = { ok: true, username: USERNAME, pas
     elements['input[type="text"]'] = username;
     elements['input[type="checkbox"]'] = checkbox;
     elements['button[type="submit"]'] = submit;
+  }
+  if (noForm) {
+    // 模拟「已登录后再次打开」：登录页一闪而过，表单始终没渲染出来
+    for (const key of Object.keys(elements)) elements[key] = null;
   }
   const body = { innerText: '', appendChild: makeElement('', 'body').appendChild, removeChild: makeElement('', 'body').removeChild };
   const window = { location: { pathname: path } };
@@ -354,6 +358,30 @@ test('回复「未绑定租约」时提示可执行原因（不静默失败、�
   assert.ok(text.includes('未绑定租约'), '应说明未绑定');
   assert.ok(text.includes('chrome://extensions'), '应指向副本冲突的排查入口');
   assert.equal(h.clicks.length, 0);
+});
+
+test('已登录后再次打开（登录页一闪即跳走）：不弹「未找到表单」，静默收尾', async () => {
+  const h = dom({ noForm: true });
+  vm.runInContext(autofillScript, h.context);
+  await flush();
+  await flush();
+  // 站点认出已有会话，在 8s 等待窗口内跳到 /search
+  h.window.location.pathname = '/search';
+  h.fireTimeouts();
+  await flush();
+  const text = h.notices.map((n) => n.textContent ?? '').join('');
+  assert.equal(text.includes('未找到'), false, '已离开登录页就不该报「未找到登录表单」');
+  assert.equal(h.notices.length, 0);
+});
+
+test('提示条在离开登录页后自动清除（SPA 路由切换不重载脚本）', async () => {
+  const h = dom({ reply: { ok: false, error: '当前标签页未绑定租约' } });
+  await startAutofill(h);
+  assert.equal(h.notices.length, 1, '先应给出未绑定提示');
+
+  h.window.location.pathname = '/search';
+  h.fireIntervals();
+  assert.equal(h.notices.length, 0, '离开登录页后提示必须被清掉');
 });
 
 test('非登录页 / SW 未绑定租约：不发请求、不改动表单', async () => {

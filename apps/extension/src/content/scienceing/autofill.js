@@ -11,6 +11,8 @@
  *  4. 自动勾选用户协议、**自动点击登录按钮**；
  *  5. 若出现「账号已经在其他地方登录」确认框：**绝不代点**，插入页面内提示交人工处理；
  *  6. 无冲突且 URL 离开登录页 / 表单消失 → 视为登录成功，科应自己跳 /search（首页）。
+ *  7. 已登录后再次点「打开科应」：站点会打开登录页并立刻跳走，此时**静默收尾**，
+ *     绝不弹「未找到登录表单」，提示也会随 SPA 路由切换自动清除（见 watchLeaveLogin）。
  *
  * 安全边界（与 COOKIE-PRD §3.2 一致）：
  *  - 密码只在函数局部变量里存活，填充完立即置空；
@@ -34,8 +36,11 @@
   const CONFLICT_OBSERVE_MS = 180_000;
   /** 勾选协议到点击提交之间的等待：给 React 一次状态更新，避免按钮仍为 disabled。 */
   const AGREEMENT_SETTLE_MS = 150;
+  /** 离开登录页的检测间隔：科应是 SPA，路由切换不会重新注入脚本，只能主动轮询路径。 */
+  const LEAVE_POLL_MS = 600;
 
   let started = false;
+  let leaveTimer = null;
 
   function isLoginPage() {
     try {
@@ -45,8 +50,28 @@
     }
   }
 
+  /**
+   * 离开登录页就收尾。
+   *
+   * 典型场景：账号已经登录过、未归还想再点一次「打开科应」。站点认出已有会话，
+   * 打开登录页后立刻跳到 /search；脚本还在等表单，8 秒后弹「未找到登录表单」，
+   * 而这条提示没有任何时机被清掉，会一直盖在页面顶部。
+   * 这里用轮询路径兜住 SPA 跳转：一旦不在登录页，立即清提示并停止观察。
+   */
+  function watchLeaveLogin() {
+    if (leaveTimer !== null) return;
+    leaveTimer = setInterval(() => {
+      if (isLoginPage()) return;
+      clearInterval(leaveTimer);
+      leaveTimer = null;
+      clearNotice();
+    }, LEAVE_POLL_MS);
+  }
+
   /** 页面内提示条。只写不含凭据的说明文字，独立节点不影响登录表单。 */
   function showNotice(text, tone) {
+    // 已经离开登录页（登录成功 / 站点自动跳走）就不再打扰用户
+    if (!isLoginPage()) return;
     try {
       let box = document.getElementById(NOTICE_ID);
       if (!box) {
@@ -302,6 +327,14 @@
     const config = reply.config || {};
     const credentials = { username: reply.username, password: reply.password };
     const form = await waitForForm(config);
+
+    // 等待期间已经离开登录页 = 站点认出已有会话并自动跳走（重复点「打开科应」的常见结果）。
+    // 这不是失败，静默收尾，绝不能弹「未找到登录表单」。
+    if (!isLoginPage()) {
+      clearNotice();
+      return;
+    }
+
     if (!form) {
       showNotice('自动填充失败：未找到科应登录表单（账号框 / 密码框）。可能页面尚未渲染完成或平台已改版，请刷新重试；持续失败请联系管理员。', 'warn');
       return;
@@ -362,6 +395,8 @@
   async function start() {
     if (started || !isLoginPage()) return;
     started = true;
+    // 无论在等表单、等凭据还是提交后，一旦离开登录页立刻清提示（SPA 跳转不会重载脚本）
+    watchLeaveLogin();
     let reply = null;
     try {
       // 请求里不含任何凭据；SW 校验 tab 绑定后才回传密码。

@@ -117,6 +117,7 @@ window.addEventListener('message', (e) => {
 
 **选择器兜底（1.6.1）**：热配选择器全部落空时，按结构定位——页面第一个 `input[type=password]`，以及它所在 `form` 里的第一个文本输入 / 复选框 / `button[type=submit]`。平台把 id、class 改掉也不会静默失败；仍找不到表单时页面顶部给出明确提示（而不是「什么都没发生」）。
 **未绑定提示（1.6.1）**：`AUTOFILL_REQUEST` 返回「当前标签页未绑定租约」时不再静默跳过，而是提示「请从看板点『打开科应』；若多开助手副本，请只保留一个」。
+**已登录不再误报（1.6.3）**：账号登录成功后未归还又点一次「打开科应」时，站点会打开登录页并立刻跳走（已登录），此前会等表单 8s 后弹「未找到科应登录表单」，且提示不会被清除。现在：① 等待期间离开登录页即静默收尾、不弹提示；② `watchLeaveLogin` 轮询路径，一旦不在登录页就清除提示（SPA 路由切换不重载脚本）；③ 复用到已登录的科应标签页时，`BIND_ACK` 返回 `alreadySignedIn:true`，看板提示「已切到科应页面」而不是「正在自动填充」。
 **重复副本（1.6.1）**：`extensionId` 用于看板识别多副本；`BIND_AND_OPEN` 对同一租约幂等（连点复用同一标签页，`reused:true`）；悬浮窗宿主已存在时按绑定状态让位/接管，避免已绑定的页面被另一个副本的「未绑」环盖住。
 
 领取时，worker 以 `chrome-extension://<runtime.id>` Origin 调用 `POST /api/extension/claim-proof`，再把短时一次性 `extensionProof` 提交给 `POST /api/leases`。证明绑定当前用户、扩展 ID 与版本且消费后失效；普通看板页面仅伪造请求体版本号无法领取。企业部署建议同时设置后端 `SCIENCEING_EXTENSION_IDS` 白名单。
