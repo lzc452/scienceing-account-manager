@@ -301,12 +301,18 @@ async function openScienceingTab({ leaseId, leaseToken, accountCode }) {
     } catch {
       // 聚焦失败不影响绑定，用户仍可在原标签页继续
     }
-    // 仍停在登录页：多半上次自动填充没走通（表单未就绪 / 密码未托管），重载一次重走流程
-    if (isLoginUrl(existing.url)) await reloadTab(existing.id);
+    // 仍停在登录页：多半上次自动填充没走通（表单未就绪 / 密码未托管），重载一次重走流程；
+    // 已经不在登录页 = 上次登录成功、页面停在科应内部，直接聚焦即可，绝不能再去等表单。
+    const onLoginPage = isLoginUrl(existing.url);
+    if (onLoginPage) await reloadTab(existing.id);
     await persist();
     void pollLease(leaseId);
-    console.log('[scienceing-extension] BIND_AND_OPEN 复用已打开的科应标签页', { tabId: existing.id, leaseId });
-    return { ok: true, leaseId, tabId: existing.id, reused: true };
+    console.log('[scienceing-extension] BIND_AND_OPEN 复用已打开的科应标签页', {
+      tabId: existing.id,
+      leaseId,
+      alreadySignedIn: !onLoginPage,
+    });
+    return { ok: true, leaseId, tabId: existing.id, reused: true, alreadySignedIn: !onLoginPage };
   }
 
   const tab = await chrome.tabs.create({ url: SCIENCEING_URL, active: true });

@@ -109,6 +109,11 @@ async function onExtensionAck(event) {
   if (event.data?.type !== 'BIND_ACK') return
   if (event.data.ok) {
     bindRetried = false
+    // 复用到的是「已经登录进去」的科应页面：只切换过去，不再走登录流程，避免用户以为要重新登录
+    if (event.data.alreadySignedIn) {
+      toast({ title: '已切到科应页面', description: '该窗口已登录，无需重复登录', variant: 'success' })
+      return
+    }
     toast({ title: '已打开科应登录页', description: '正在自动填充并完成登录', variant: 'success' })
     return
   }
@@ -204,7 +209,10 @@ async function onOpenScienceing() {
       { source: 'scienceing-dashboard', type: 'BIND_AND_OPEN', leaseId, leaseToken, accountCode },
       '*',
     )
-    toast({ title: '正在打开科应', description: `${accountCode} 将在新标签页打开` })
+    toast({
+      title: '正在打开科应',
+      description: accountCode ? `${accountCode} 正在打开，已有科应窗口会直接切过去` : '正在打开科应窗口',
+    })
   } catch (e) {
     toast({ title: '无法打开科应', description: e?.message || '租约令牌获取失败', variant: 'destructive' })
   } finally {
