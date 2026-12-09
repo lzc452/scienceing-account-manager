@@ -230,3 +230,24 @@ test('看板内容脚本完整转发指定账号及请求 id', async () => {
   assert.deepEqual(forwarded.at(-1), { type: 'CLAIM_LEASE', authToken: 'user-token', accountId: 3 });
   assert.equal(replies.at(-1).requestId, 'request-3');
 });
+
+test('keta.scienceing.com 智能体页被识别为科应域：可查绑定、可上报 Activity', async () => {
+  const h = worker();
+  const keta = sender(10, 'https://keta.scienceing.com/chat');
+  assert.equal((await h.request({ type: 'GET_TAB_LEASE' }, keta)).bound, true, 'keta 页应能查到租约绑定');
+  const reported = await h.request({ type: 'REPORT_ACTIVITY', leaseId: 7 }, keta);
+  assert.equal(reported.ok, true, 'keta 页的真实操作应计入续期');
+});
+
+test('manifest 覆盖 keta 子域，且只注入监控/悬浮窗、不注入登录回填', () => {
+  const manifest = JSON.parse(readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'));
+  assert.ok(manifest.host_permissions.includes('https://keta.scienceing.com/*'));
+
+  const ketaBlocks = manifest.content_scripts.filter((block) => block.matches.includes('https://keta.scienceing.com/*'));
+  assert.equal(ketaBlocks.length, 1, '应有且只有一个 keta 注入块');
+  const js = ketaBlocks[0].js.join(' ');
+  assert.ok(js.includes('scienceing.js'), '必须注入 Activity 监控');
+  assert.ok(js.includes('panel.js'), '必须注入悬浮窗');
+  assert.ok(!js.includes('autofill.js'), 'keta 无 /user/login，不应注入自动登录');
+  assert.ok(config.SCIENCEING_ORIGINS.includes('https://keta.scienceing.com'));
+});

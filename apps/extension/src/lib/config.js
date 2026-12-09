@@ -19,8 +19,18 @@ export const DASHBOARD_URL = 'http://localhost:5173';
 /** 看板「我的账号」地址（悬浮窗「立即归还」确认后跳转，由看板完成释放确认）。 */
 export const DASHBOARD_MY_URL = 'http://localhost:5173/my';
 
-/** 科应平台域名（content script 注入 + 打开 Tab 目标）。 */
-export const SCIENCEING_ORIGINS = ['https://www.scienceing.com', 'https://scienceing.com'];
+/**
+ * 科应平台域名（content script 注入 + 打开 Tab 目标 + 归还时清本机会话）。
+ *
+ * keta.scienceing.com 是科应新建的智能体应用：同样使用共享账号登录，需要 Activity
+ * 续期监控与悬浮窗；但它没有 /user/login 登录页，所以 manifest 里只给它注入
+ * scienceing.js + panel.js，不注入 autofill.js / 密码框样式。
+ */
+export const SCIENCEING_ORIGINS = [
+  'https://www.scienceing.com',
+  'https://scienceing.com',
+  'https://keta.scienceing.com',
+];
 
 /**
  * BIND_AND_OPEN 时打开的地址：**科应登录页**（不再是首页）。

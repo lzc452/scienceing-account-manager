@@ -164,7 +164,11 @@ test('标签页不可达：退回 browsingData，且只清科应两域', async (
 
   assert.equal(h.browsingDataCalls.length, 1);
   const call = h.browsingDataCalls[0];
-  assert.deepEqual(call.options.origins, ['https://www.scienceing.com', 'https://scienceing.com']);
+  assert.deepEqual(call.options.origins, [
+    'https://www.scienceing.com',
+    'https://scienceing.com',
+    'https://keta.scienceing.com',
+  ]);
   assert.equal(call.types.localStorage, true);
   assert.equal(call.types.indexedDB, true);
   assert.equal(call.types.serviceWorkers, true);
