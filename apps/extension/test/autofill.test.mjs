@@ -225,8 +225,22 @@ function dom({ path = '/user/login', reply = { ok: true, username: USERNAME, pas
         if (this.onclick) this.onclick();
         if (tag === 'checkbox') { this.checked = true; this.dispatchEvent({ type: 'change' }); }
       },
-      appendChild(child) { child.parentNode = this; notices.push(child); },
-      removeChild(child) { child.parentNode = null; const i = notices.indexOf(child); if (i >= 0) notices.splice(i, 1); },
+      children: [],
+      appendChild(child) {
+        child.parentNode = this;
+        this.children.push(child);
+        // 只有挂到 body 上的才算「一条提示」；提示条内部的 × 按钮不计数
+        if (this === body) notices.push(child);
+      },
+      removeChild(child) {
+        child.parentNode = null;
+        const ci = this.children.indexOf(child);
+        if (ci >= 0) this.children.splice(ci, 1);
+        if (this === body) {
+          const i = notices.indexOf(child);
+          if (i >= 0) notices.splice(i, 1);
+        }
+      },
     };
     return el;
   };
@@ -264,13 +278,14 @@ function dom({ path = '/user/login', reply = { ok: true, username: USERNAME, pas
     // 模拟「已登录后再次打开」：登录页一闪而过，表单始终没渲染出来
     for (const key of Object.keys(elements)) elements[key] = null;
   }
-  const body = { innerText: '', appendChild: makeElement('', 'body').appendChild, removeChild: makeElement('', 'body').removeChild };
+  const body = makeElement('', 'body');
+  body.innerText = '';
   const window = { location: { pathname: path } };
   const document = {
     readyState: 'complete', body, documentElement: {},
     querySelector: (selector) => elements[selector] ?? null,
     getElementById: () => notices[0] ?? null,
-    createElement: () => makeElement('', 'div'),
+    createElement: (tag) => makeElement('', tag || 'div'),
     addEventListener() {},
   };
   const chrome = { runtime: { sendMessage: async (message) => { requests.push(clone(message)); return reply; } } };
@@ -285,8 +300,9 @@ function dom({ path = '/user/login', reply = { ok: true, username: USERNAME, pas
     clearInterval: (id) => { const i = intervals.findIndex((t) => t.id === id); if (i >= 0) intervals.splice(i, 1); },
   });
 
-  const fireTimeouts = () => {
-    for (const t of [...timeouts]) { t.fn(); }
+  /** 推进定时器；传 maxDelay 可只推进「协议等待 150ms」而不误触发「提示 6s 自动关闭」。 */
+  const fireTimeouts = (maxDelay = Infinity) => {
+    for (const t of [...timeouts]) { if (t.delay <= maxDelay) t.fn(); }
   };
   const fireIntervals = () => {
     for (const t of [...intervals]) t.fn();
@@ -298,7 +314,7 @@ async function startAutofill(h) {
   vm.runInContext(autofillScript, h.context);
   await flush();
   await flush();
-  h.fireTimeouts();      // 推进「勾选协议后的 150ms 等待」
+  h.fireTimeouts(500);   // 只推进「勾选协议后的 150ms 等待」，不触发提示的 6s 自动关闭
   await flush();
 }
 
@@ -367,7 +383,7 @@ test('已登录后再次打开（登录页一闪即跳走）：不弹「未找�
   await flush();
   // 站点认出已有会话，在 8s 等待窗口内跳到 /search
   h.window.location.pathname = '/search';
-  h.fireTimeouts();
+  h.fireTimeouts(8000);  // 推进 waitForForm 的 8s 超时
   await flush();
   const text = h.notices.map((n) => n.textContent ?? '').join('');
   assert.equal(text.includes('未找到'), false, '已离开登录页就不该报「未找到登录表单」');
@@ -382,6 +398,27 @@ test('提示条在离开登录页后自动清除（SPA 路由切换不重载脚�
   h.window.location.pathname = '/search';
   h.fireIntervals();
   assert.equal(h.notices.length, 0, '离开登录页后提示必须被清掉');
+});
+
+test('提示条：点 × 可手动关闭（含单点冲突等所有文案）', async () => {
+  const h = dom({ reply: { ok: false, error: '当前标签页未绑定租约' } });
+  await startAutofill(h);
+  assert.equal(h.notices.length, 1);
+
+  const box = h.notices[0];
+  const close = box.children.find((c) => c.tag === 'button');
+  assert.ok(close, '提示条应带 × 关闭按钮');
+  close.dispatchEvent({ type: 'click' });
+  assert.equal(h.notices.length, 0, '点 × 后提示应立即消失');
+});
+
+test('提示条：6 秒后自动消失', async () => {
+  const h = dom({ reply: { ok: false, error: '当前标签页未绑定租约' } });
+  await startAutofill(h);
+  assert.equal(h.notices.length, 1);
+
+  h.fireTimeouts(6000);
+  assert.equal(h.notices.length, 0, '6 秒后应自动关闭');
 });
 
 test('非登录页 / SW 未绑定租约：不发请求、不改动表单', async () => {

@@ -13,6 +13,8 @@
  *  6. 无冲突且 URL 离开登录页 / 表单消失 → 视为登录成功，科应自己跳 /search（首页）。
  *  7. 已登录后再次点「打开科应」：站点会打开登录页并立刻跳走，此时**静默收尾**，
  *     绝不弹「未找到登录表单」，提示也会随 SPA 路由切换自动清除（见 watchLeaveLogin）。
+ *  8. 所有页面内提示统一带 × 手动关闭，且 6 秒后自动消失（含单点冲突提示，
+ *    冲突仍需用户本人在科应弹窗上点「确 定」，助手不代点）。
  *
  * 安全边界（与 COOKIE-PRD §3.2 一致）：
  *  - 密码只在函数局部变量里存活，填充完立即置空；
@@ -36,11 +38,14 @@
   const CONFLICT_OBSERVE_MS = 180_000;
   /** 勾选协议到点击提交之间的等待：给 React 一次状态更新，避免按钮仍为 disabled。 */
   const AGREEMENT_SETTLE_MS = 150;
+  /** 提示条存活时间：6 秒后自动关闭（与看板 toast 一致）。 */
+  const NOTICE_TTL_MS = 6000;
   /** 离开登录页的检测间隔：科应是 SPA，路由切换不会重新注入脚本，只能主动轮询路径。 */
   const LEAVE_POLL_MS = 600;
 
   let started = false;
   let leaveTimer = null;
+  let noticeTimer = null;
 
   function isLoginPage() {
     try {
@@ -80,7 +85,7 @@
         box.setAttribute(
           'style',
           'position:fixed;z-index:2147483647;top:16px;left:50%;transform:translateX(-50%);'
-            + 'max-width:min(560px,90vw);padding:12px 16px;border-radius:10px;'
+            + 'max-width:min(560px,90vw);padding:12px 40px 12px 16px;border-radius:10px;'
             + 'box-shadow:0 8px 28px rgba(0,0,0,.18);font:14px/1.6 system-ui,sans-serif;text-align:center;',
         );
         (document.body || document.documentElement).appendChild(box);
@@ -89,13 +94,40 @@
       box.style.background = warn ? '#fff7e6' : '#eef6ff';
       box.style.color = warn ? '#8a4b00' : '#0b4a8f';
       box.style.border = `1px solid ${warn ? '#ffd591' : '#91caff'}`;
+
+      // textContent 会清掉旧的子节点，所以先写文案、再重建 × 按钮，保证每次更新都能手动关闭
       box.textContent = text;
+      const close = document.createElement('button');
+      close.type = 'button';
+      close.setAttribute('aria-label', '关闭提示');
+      close.setAttribute(
+        'style',
+        'position:absolute;top:4px;right:8px;border:0;background:transparent;cursor:pointer;'
+          + 'font-size:18px;line-height:1;color:inherit;padding:2px 6px;',
+      );
+      close.textContent = '×';
+      close.addEventListener('click', (event) => {
+        if (event && typeof event.stopPropagation === 'function') event.stopPropagation();
+        clearNotice();
+      });
+      box.appendChild(close);
+
+      // 6 秒自动关闭；新提示替换旧计时器，避免旧 timer 误清新提示
+      if (noticeTimer !== null) clearTimeout(noticeTimer);
+      noticeTimer = setTimeout(() => {
+        noticeTimer = null;
+        clearNotice();
+      }, NOTICE_TTL_MS);
     } catch {
       // 页面 DOM 受限时静默跳过提示，不影响填充主流程
     }
   }
 
   function clearNotice() {
+    if (noticeTimer !== null) {
+      clearTimeout(noticeTimer);
+      noticeTimer = null;
+    }
     try {
       const box = document.getElementById(NOTICE_ID);
       if (box && box.parentNode) box.parentNode.removeChild(box);

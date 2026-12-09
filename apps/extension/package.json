@@ -1,6 +1,6 @@
 {
   "name": "@scienceing/extension",
-  "version": "1.6.3",
+  "version": "1.6.4",
   "private": true,
   "type": "module",
   "description": "科应共享账号管理平台浏览器扩展：看板握手 / 版本检测 / Lease 绑定 / 登录页自动回填与自动登录 / 多 Tab 继承 / Activity 监听 / 归还时清理本机会话 / Shadow DOM 悬浮窗（最小权限）。",
