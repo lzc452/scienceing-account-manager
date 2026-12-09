@@ -11,8 +11,9 @@ import { authState, detectExtension, downloadExtensionZip, isLoggedIn, loadExten
  * 公开布局（首页 / 我的账号）
  *
  * 布局与层次（本次优化）：
- * - 顶栏与页面同用 canvas 底色，仅靠 1px hairline 分隔；paper(#ffffff) 只留给
- *   内容卡片。整站只有一条背景基线，白色永远是「被承载的内容面」。
+ * - 顶栏整条通栏使用 paper(#ffffff) 白底：大屏下 page-container 居中收窄后，
+ *   两侧区域也必须保持白色，不能露出 canvas 灰底（此前 bg-canvas/90 会导致
+ *   头部左右两侧发灰，与白色内容区割裂）。仅靠 1px hairline 与内容区分隔。
  * - 顶栏右侧导航在窄屏逐级降级（隐藏用户名 → 退出按钮只留图标），
  *   保证 320px 宽下不换行、不溢出。
  * - 助手检测组件（PluginChip）常驻顶栏「科应共享账号」旁，全站可见。
@@ -24,13 +25,11 @@ const props = defineProps({
 
 const router = useRouter()
 const userLabel = computed(() => authState.user?.displayName || authState.user?.username || '')
-const isAdmin = computed(() => authState.user.role === "ADMIN" || false)
+const isAdmin = computed(() => authState.user?.role === 'ADMIN')
 
 // 布局层启动扩展握手检测（幂等），保证顶栏的助手状态在任何页面都可用
 onMounted(() => {
-  console.log('PublicLayout mounted, detectExtension()')
-  // 显示authState.user
-  console.log('authState.user:', authState.user)
+  // 布局层启动扩展握手检测（幂等），保证顶栏的助手状态在任何页面都可用
   detectExtension()
   // 扩展下载包元信息（版本/更新时间），仅供展示，失败不影响下载入口
   loadExtensionPackage()
@@ -52,7 +51,7 @@ function confirmLogout() {
 <template>
   <div class="flex min-h-screen w-full flex-col bg-canvas">
     <header
-      class="sticky top-0 z-20 border-b border-hairline bg-canvas/90 backdrop-blur"
+      class="sticky top-0 z-20 border-b border-hairline bg-paper"
     >
       <!-- 顶栏内部沿用与内容区一致的容器宽度，brand 与内容左边缘严格对齐 -->
       <div class="page-container flex h-14 items-center gap-3">

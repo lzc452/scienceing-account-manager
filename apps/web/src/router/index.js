@@ -8,7 +8,7 @@ import LeasesPage from '@/pages/admin/LeasesPage.vue'
 import LogsPage from '@/pages/admin/LogsPage.vue'
 import SettingsPage from '@/pages/admin/SettingsPage.vue'
 import ComponentShowcase from '@/views/ComponentShowcase.vue'
-import { authState, isLoggedIn } from '@/api'
+import { authState, ensureSessionChecked, isLoggedIn } from '@/api'
 
 /**
  * 路由（PRD §38）。
@@ -44,7 +44,14 @@ const router = createRouter({
   ],
 })
 
-router.beforeEach((to) => {
+router.beforeEach(async (to) => {
+  // 首屏先用 httpOnly cookie 校验 localStorage 里缓存的登录态（只校验一次）。
+  // 关键：必须在下面的 requiresAuth / force-password 判断之前完成——
+  // 否则 cookie 已过期但本地残留旧 user 时，守卫会误判为「已登录」，
+  // 页面据此请求需认证接口拿到 401，最后卡在「账号池不可用」且刷新无效。
+  // 校验失败（会话失效）时 ensureSessionChecked 内部已清空登录态，这里会得到游客态。
+  await ensureSessionChecked()
+
   // 首次登录强制改密（t14）：mustChangePassword 用户只能停留在 /force-password，
   // 其它任何页面（含登录页）一律重定向回改密页 —— 弹窗无法通过页面交互关闭。
   // 登录态以「用户信息」为准，而非内存中的 token：

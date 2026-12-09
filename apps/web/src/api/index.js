@@ -270,6 +270,19 @@ function persist() {
   localStorage.removeItem('scienceing_token')
 }
 
+/**
+ * 统一的「清除登录态」出口：主动登出、会话失效（401）、强制改密会话异常都走这里。
+ * 过去只有 fetchMe 的 401 分支清本地缓存，而它从未在启动时调用，导致 cookie
+ * 过期后 localStorage 里的旧 user 一直让界面误以为已登录——账号池接口返回 401
+ * 后页面卡在「不可用」，刷新也无法恢复。现在任何请求 401 都会清掉这里的展示态。
+ */
+function clearSession() {
+  authState.token = ''
+  authState.user = null
+  clearLeaseToken()
+  persist()
+}
+
 class ApiError extends Error {
   constructor(message, status, code = null) {
     super(message)
@@ -298,6 +311,11 @@ export async function http(method, path, body) {
   const text = await res.text()
   const data = text ? safeParse(text) : null
   if (!res.ok) {
+    // 会话失效（cookie 过期 / 被撤销）的统一兜底：任何接口返回 401 都清掉本地
+    // 缓存的登录态，让界面回到游客态（右上角只剩「登录」、首页显示公开账号池）。
+    // 例外：登录接口本身的 401 只是账号/密码错误，不应误伤（此时本就未登录，
+    // 但保留语义清晰，避免将来登录失败时带动其它副作用）。
+    if (res.status === 401 && path !== '/auth/login') clearSession()
     const message = Array.isArray(data?.message)
       ? data.message.join('，')
       : data?.message || `请求失败（${res.status}）`
@@ -331,9 +349,7 @@ export async function logout() {
       // 网络异常时仍清空本地登录态
     }
   }
-  authState.token = ''
-  authState.user = null
-  persist()
+  clearSession()
 }
 
 /**
@@ -355,20 +371,35 @@ export async function fetchMe() {
   if (USE_MOCK) {
     return mockApi.me()
   }
+  // http() 已在 401 时统一清除登录态（见 clearSession），这里只负责写回最新用户信息。
+  const user = await http('GET', '/auth/me')
+  authState.user = user
+  persist()
+  return user
+}
+
+/**
+ * 启动时校验 localStorage 里缓存的会话是否仍然有效（整个 SPA 生命周期只跑一次）。
+ *
+ * 背景：会话凭证是 httpOnly cookie，localStorage 里的 user 只是「首屏展示态」。
+ * 过去没有任何地方在启动时校验它，导致 cookie 过期后旧 user 一直留在界面上。
+ * 由路由守卫在首次导航前 await，保证首屏渲染时登录态是准确的：
+ *   - 会话有效 → 写回最新的 user（含 role / mustChangePassword 变更）
+ *   - 会话失效 → http() 的 401 处理已清掉 user，守卫据此走游客分支
+ *   - 网络错误等非 401 失败 → 保留现有展示态，交给后续业务接口的 401 兜底清除
+ */
+let sessionChecked = false
+export async function ensureSessionChecked() {
+  if (sessionChecked) return
+  if (!authState.user) {
+    sessionChecked = true
+    return
+  }
   try {
-    const user = await http('GET', '/auth/me')
-    authState.user = user
-    persist()
-    return user
-  } catch (err) {
-    // 会话已失效（cookie 过期 / 被撤销）：必须清掉本地残留的展示态，
-    // 否则 localStorage 里的旧 user 会让界面一直以为还处于登录状态。
-    if (err instanceof ApiError && err.status === 401) {
-      authState.token = ''
-      authState.user = null
-      persist()
-    }
-    throw err
+    await fetchMe()
+    sessionChecked = true
+  } catch {
+    // 非 401 错误（网络抖动 / 5xx）：不标记完成，下次导航再试；旧展示态暂时保留。
   }
 }
 
