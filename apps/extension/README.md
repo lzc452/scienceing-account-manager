@@ -119,6 +119,10 @@ window.addEventListener('message', (e) => {
 **未绑定提示（1.6.1）**：`AUTOFILL_REQUEST` 返回「当前标签页未绑定租约」时不再静默跳过，而是提示「请从看板点『打开科应』；若多开助手副本，请只保留一个」。
 **已登录不再误报（1.6.3）**：账号登录成功后未归还又点一次「打开科应」时，站点会打开登录页并立刻跳走（已登录），此前会等表单 8s 后弹「未找到科应登录表单」，且提示不会被清除。现在：① 等待期间离开登录页即静默收尾、不弹提示；② `watchLeaveLogin` 轮询路径，一旦不在登录页就清除提示（SPA 路由切换不重载脚本）；③ 复用到已登录的科应标签页时，`BIND_ACK` 返回 `alreadySignedIn:true`，看板提示「已切到科应页面」而不是「正在自动填充」。
 **提示可关闭（1.6.4）**：`showNotice` 产生的所有页面内提示（含单点冲突、凭据不可用、未找到表单等 12 种文案）统一带右上角 `×` 手动关闭按钮，且 **6 秒后自动消失**，与看板 toast 行为一致；新提示替换旧计时器，避免旧 timer 误清新提示。注意：单点冲突提示的自动消失**不影响**人工处理——科应弹窗上的「确 定」仍需用户本人点击，助手不代点。
+
+**Keta 智能体页（1.6.5）**：科应新建的 `https://keta.scienceing.com/` 使用同一套共享账号，但它是独立子域，旧的 `matches` / `SCIENCEING_ORIGINS` 只覆盖 `www.scienceing.com` 与裸域，content script 根本不注入——没有悬浮窗、Activity 不续期、归还时也不清该域会话。现在 ① manifest 增加 keta 的 `host_permissions`，并新增一个**更窄的注入块**：只注入 `scienceing.js` + `panel.js`（不注入 `autofill.js` / 密码框样式，因为 keta 没有 `/user/login`）；② `SCIENCEING_ORIGINS` 增加 keta，后台 `isScienceingUrl()` 认它，租约绑定 / Activity 上报 / `browsingData` 清理都覆盖它。
+注意：直接手输网址打开 keta 仍按既有设计视为「未绑」（需从看板点「打开科应」登录后在同一标签页跳转，或从已绑定页面点链接打开新标签页继承绑定）才计入续期。
+
 **重复副本（1.6.1）**：`extensionId` 用于看板识别多副本；`BIND_AND_OPEN` 对同一租约幂等（连点复用同一标签页，`reused:true`）；悬浮窗宿主已存在时按绑定状态让位/接管，避免已绑定的页面被另一个副本的「未绑」环盖住。
 
 领取时，worker 以 `chrome-extension://<runtime.id>` Origin 调用 `POST /api/extension/claim-proof`，再把短时一次性 `extensionProof` 提交给 `POST /api/leases`。证明绑定当前用户、扩展 ID 与版本且消费后失效；普通看板页面仅伪造请求体版本号无法领取。企业部署建议同时设置后端 `SCIENCEING_EXTENSION_IDS` 白名单。
