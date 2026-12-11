@@ -5,7 +5,7 @@ import { LogOut } from 'lucide-vue-next'
 import Button from '@/components/ui/Button.vue'
 import Dialog from '@/components/ui/Dialog.vue'
 import PluginChip from '@/components/PluginChip.vue'
-import { authState, detectExtension, downloadExtensionZip, isLoggedIn, loadExtensionPackage, logout, pluginState, redetectExtension } from '@/api'
+import { authState, detectExtension, downloadExtensionZip, extensionPackage, isLoggedIn, loadExtensionPackage, logout, pluginState, redetectExtension } from '@/api'
 
 /**
  * 公开布局（首页 / 我的账号）
@@ -26,6 +26,11 @@ const props = defineProps({
 const router = useRouter()
 const userLabel = computed(() => authState.user?.displayName || authState.user?.username || '')
 const isAdmin = computed(() => authState.user?.role === 'ADMIN')
+/**
+ * 顶栏下载按钮提示里用的「最新版」：优先取扩展回报的 config.latestVersion，
+ * 回落到 /extension/config 里的托管包版本（扩展未安装时只能靠后者）。
+ */
+const latestExtensionVersion = computed(() => pluginState.latestVersion || extensionPackage.version || '')
 
 // 布局层启动扩展握手检测（幂等），保证顶栏的助手状态在任何页面都可用
 onMounted(() => {
@@ -64,6 +69,7 @@ function confirmLogout() {
           :state="pluginState.status"
           :version="pluginState.version"
           :min-version="pluginState.minimumVersion"
+          :latest-version="latestExtensionVersion"
           :duplicates="pluginState.duplicateExtensions"
           class="hidden sm:flex"
           @download="downloadExtensionZip"
